@@ -1,3 +1,5 @@
+#define _USE_MATH_DEFINES
+
 #include <cstdint>
 #include <climits>
 #include <vector>
@@ -26,6 +28,7 @@ struct Vector {
 
 struct Vertex {
 	Vector position;
+	Vector color;
 	// NOTE: You can add more attributes
 };
 
@@ -55,6 +58,20 @@ float model_rotation;
 Vector model_color = {0.5f, 1.0f, 0.7f };
 bool model_spin = true;
 
+Vector model_size {1.0f, 1.0f, 1.0f}; // полные размеры X,Y,Z (в условных единицах)
+Vector model_scale_frame {1.0f, 1.0f, 1.0f}; // масштаб на кадр (учитывая пульсацию по Y)
+
+bool   pulseY     = true;   // включить "пульсацию" по оси Y
+float  pulse_amp  = 0.25f;  // амплитуда
+float  pulse_freq = 1.0f;   // частота в герцах
+
+bool  anim_paused   = false;   // "Пауза"
+bool  anim_reverse  = false;   // "Реверс вращения"
+float spin_speed    = 1.0f;    // угловая скорость (рад/с)
+
+// Аккумулятор собственного "времени анимации" (зависит от паузы)
+float t_anim = 0.0f;
+
 Matrix identity() {
 	Matrix result{};
 
@@ -64,6 +81,15 @@ Matrix identity() {
 	result.m[3][3] = 1.0f;
 	
 	return result;
+}
+
+// scale матрица
+Matrix scale(Vector s) {
+	Matrix r = identity();
+	r.m[0][0] = s.x;
+	r.m[1][1] = s.y;
+	r.m[2][2] = s.z;
+	return r;
 }
 
 Matrix projection(float fov, float aspect_ratio, float near, float far) {
@@ -308,6 +334,12 @@ void initialize() {
 				.format = VK_FORMAT_R32G32B32_SFLOAT, // NOTE: 3-component vector of floats
 				.offset = offsetof(Vertex, position), // NOTE: Offset of "position" field in a Vertex struct
 			},
+			{
+				.location = 1,
+				.binding  = 0,
+				.format   = VK_FORMAT_R32G32B32_SFLOAT,
+				.offset   = offsetof(Vertex, color),
+			}
 			// NOTE: If you want more attributes per vertex, declare them here
 #if 0
 			{
@@ -462,13 +494,32 @@ void initialize() {
 	//  |       \  |
 	// (v3)------(v2)
 	Vertex vertices[] = {
-		{{-1.0f, -1.0f, 0.0f}},
-		{{1.0f, -1.0f, 0.0f}},
-		{{1.0f, 1.0f, 0.0f}},
-		{{-1.0f, 1.0f, 0.0f}},
+		//         position                 color (RGB)
+		{{-0.5f, -0.5f, 0.5f}, {1.0f, 0.0f, 0.0f}}, // 0 - красный
+		{{ 0.5f, -0.5f, 0.5f}, {0.0f, 1.0f, 0.0f}}, // 1 - зелёный
+		{{ 0.5f,  0.5f, 0.5f}, {0.0f, 0.0f, 1.0f}}, // 2 - синий
+		{{-0.5f,  0.5f, 0.5f}, {1.0f, 1.0f, 0.0f}}, // 3 - жёлтый
+		{{-0.5f, -0.5f,  -0.5f}, {1.0f, 0.0f, 1.0f}}, // 4 - пурпурный
+		{{ 0.5f, -0.5f,  -0.5f}, {0.0f, 1.0f, 1.0f}}, // 5 - бирюзовый
+		{{ 0.5f,  0.5f,  -0.5f}, {1.0f, 0.5f, 0.0f}}, // 6 - оранжевый
+		{{-0.5f,  0.5f,  -0.5f}, {1.0f, 1.0f, 1.0f}}, // 7 - белый
 	};
 
-	uint32_t indices[] = { 0, 1, 2, 2, 3, 0 };
+	// Индексы для 12 треугольников (36 индексов) — ориентированы "по часовой"
+	uint32_t indices[] = {
+		// Z- (back face)
+		0, 2, 1,   0, 3, 2,
+		// Z+ (front face)
+		4, 5, 6,   4, 6, 7,
+		// Y- (bottom)
+		0, 1, 5,   0, 5, 4,
+		// Y+ (top)
+		3, 7, 6,   3, 6, 2,
+		// X+ (right)
+		1, 2, 6,   1, 6, 5,
+		// X- (left)
+		0, 4, 7,   0, 7, 3,
+	};
 
 	vertex_buffer = createBuffer(sizeof(vertices), vertices,
 	                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -495,15 +546,56 @@ void update(double time) {
 	ImGui::InputFloat3("Translation", reinterpret_cast<float*>(&model_position));
 	ImGui::SliderFloat("Rotation", &model_rotation, 0.0f, 2.0f * M_PI);
 	ImGui::Checkbox("Spin?", &model_spin);
-	// TODO: Your GUI stuff here
+
+	ImGui::Separator();
+	ImGui::Text("Cuboid size (full extents):");
+	ImGui::DragFloat("Size X", &model_size.x, 0.01f, 0.01f, 100.0f, "%.3f");
+	ImGui::DragFloat("Size Y", &model_size.y, 0.01f, 0.01f, 100.0f, "%.3f");
+	ImGui::DragFloat("Size Z", &model_size.z, 0.01f, 0.01f, 100.0f, "%.3f");
+
+	ImGui::Separator();
+	ImGui::Checkbox("Pulse along Y", &pulseY);
+	ImGui::DragFloat("Pulse amplitude", &pulse_amp, 0.001f, 0.0f, 1.0f, "%.3f");
+	ImGui::DragFloat("Pulse freq (Hz)", &pulse_freq, 0.01f, 0.0f, 10.0f, "%.2f");
+
+	ImGui::Separator();
+	ImGui::Text("Animation");
+	ImGui::Checkbox("Pause animation",   &anim_paused);
+	ImGui::Checkbox("Reverse rotation",  &anim_reverse);
+	ImGui::DragFloat("Spin speed (rad/s)", &spin_speed, 0.01f, -20.0f, 20.0f, "%.2f");
+
 	ImGui::End();
 
-	// NOTE: Animation code and other runtime variable updates go here
-	if (model_spin) {
-		model_rotation = float(time);
+	static bool  first = true;
+	static float last_time = 0.0f;
+	if (first) { last_time = time; first = false; }
+	float dt = time - last_time;
+	last_time = time;
+	if (!anim_paused) {
+		t_anim += dt;
 	}
 
-	model_rotation = fmodf(model_rotation, 2.0f * M_PI);
+	//вычисляем ротацию и пульсацию с t_anim
+	int dir = anim_reverse ? -1 : 1;
+
+	//если включён автоспин — берём угол из анимации, иначе оставляем ручной
+	if (model_spin) {
+		float angle = dir * spin_speed * t_anim;
+		const float TWO_PI = 6.283185307179586f;
+		angle = fmodf(angle, TWO_PI);
+		if (angle < 0.0f) angle += TWO_PI;
+		model_rotation = angle;
+	}
+
+	//пульсация использует то же t_anim
+	float sx = model_size.x;
+	float sy = model_size.y;
+	float sz = model_size.z;
+	if (pulseY) {
+		sy = model_size.y * (1.0f + pulse_amp * sinf(2.0f * float(M_PI) * pulse_freq * t_anim));
+		if (sy < 0.001f) sy = 0.001f;
+	}
+	model_scale_frame = { sx, sy, sz };
 }
 
 void render(VkCommandBuffer cmd, VkFramebuffer framebuffer) {
@@ -555,6 +647,15 @@ void render(VkCommandBuffer cmd, VkFramebuffer framebuffer) {
 		// NOTE: Use our quad index buffer
 		vkCmdBindIndexBuffer(cmd, index_buffer.buffer, offset, VK_INDEX_TYPE_UINT32);
 
+		auto S = scale(model_scale_frame);
+		auto R = rotation({0.0f, 1.0f, 0.0f}, model_rotation);
+		auto T = translation(model_position);
+
+		// Мы хотим: сначала масштаб, потом поворот, потом перенос → S → R → T.
+		Matrix SR = multiply(R, S);             // сначала S, затем R
+		Matrix SRT = multiply(SR, T);           // затем T
+		//Matrix SRT = multiply(T, SR);
+
 		// NOTE: Variables like model_XXX were declared globally
 		ShaderConstants constants{
 			.projection = projection(
@@ -562,8 +663,7 @@ void render(VkCommandBuffer cmd, VkFramebuffer framebuffer) {
 				float(veekay::app.window_width) / float(veekay::app.window_height),
 				camera_near_plane, camera_far_plane),
 
-			.transform = multiply(rotation({0.0f, 1.0f, 0.0f}, model_rotation),
-			                      translation(model_position)),
+			.transform = SRT,
 
 			.color = model_color,
 		};
@@ -574,7 +674,7 @@ void render(VkCommandBuffer cmd, VkFramebuffer framebuffer) {
 		                   0, sizeof(ShaderConstants), &constants);
 
 		// NOTE: Draw 6 indices (3 vertices * 2 triangles), 1 group, no offsets
-		vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+		vkCmdDrawIndexed(cmd, 36, 1, 0, 0, 0);
 	}
 
 	vkCmdEndRenderPass(cmd);
