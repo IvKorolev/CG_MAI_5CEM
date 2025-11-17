@@ -5,7 +5,6 @@
 #include <iostream>
 #include <fstream>
 #include <cmath>
-
 #include <veekay/veekay.hpp>
 
 #include <vulkan/vulkan_core.h>
@@ -29,8 +28,43 @@ struct SceneUniforms {
 
 struct ModelUniforms {
 	veekay::mat4 model;
-	veekay::vec3 albedo_color; float _pad0;
+	veekay::vec3 albedo_color;
+	float _pad0;
+	veekay::vec3 specular_color;
+	float shininess;
 };
+
+struct PointLight {
+    veekay::vec3 position;
+    float _pad0;
+    veekay::vec3 color;
+    float intensity;
+};
+
+struct DirectionalLight {
+    veekay::vec3 direction;
+    float _pad0;
+    veekay::vec3 color;
+    float intensity;
+};
+
+struct LightingUniforms {
+    veekay::vec3 ambient_color;
+    float ambient_intensity;
+    DirectionalLight directional;
+    veekay::vec3 view_position;
+    float _pad1;
+    int num_point_lights;
+    int _pad2;
+    int _pad3;
+    int _pad4;
+};
+
+struct MaterialProperties {
+    veekay::vec3 specular_color;
+    float shininess;
+};
+
 
 struct Mesh {
 	veekay::graphics::Buffer* vertex_buffer;
@@ -51,6 +85,7 @@ struct Model {
 	Mesh mesh;
 	Transform transform;
 	veekay::vec3 albedo_color;
+	MaterialProperties material;
 };
 
 struct Camera {
@@ -75,10 +110,42 @@ struct Camera {
 // NOTE: Scene objects
 inline namespace {
 	Camera camera{
-		.position = {0.0f, -0.5f, -3.0f}
+		.position = {0.0f, 0.0f, -7.0f},
+		.rotation = {0.0f, -90.0f, 0.0f}
 	};
 
 	std::vector<Model> models;
+
+	LightingUniforms lighting_uniforms = {
+		.ambient_color = {0.15f, 0.15f, 0.15f},
+		.ambient_intensity = 1.0f,
+		.directional = {
+			.direction = {0.0f, -1.0f, 0.7f},
+			.color = {1.0f, 1.0f, 1.0f},
+			.intensity = 0.5f
+		},
+		.view_position = {0.0f, 0.0f, 0.0f},
+		.num_point_lights = 0
+	};
+
+	std::vector<PointLight> point_lights = {
+		{
+			.position = {-2.0f, -1.0f, 0.0f},
+			.color = {1.0f, 0.0f, 0.0f},
+			.intensity = 8.0f
+		},
+		{
+			.position = {2.0f, 1.5f, 0.0f},
+			.color = {0.0f, 1.0f, 0.0f},
+			.intensity = 8.0f
+		},
+		{
+			.position = {0.0f, 1.5f, 2.0f},
+			.color = {0.0f, 0.0f, 1.0f},
+			.intensity = 8.0f
+		}
+	};
+
 }
 
 // NOTE: Vulkan objects
@@ -96,8 +163,13 @@ inline namespace {
 	veekay::graphics::Buffer* scene_uniforms_buffer;
 	veekay::graphics::Buffer* model_uniforms_buffer;
 
+	veekay::graphics::Buffer* lighting_uniforms_buffer;
+	veekay::graphics::Buffer* point_lights_buffer;
+
+
 	Mesh plane_mesh;
 	Mesh cube_mesh;
+	Mesh wall_mesh;
 
 	veekay::graphics::Texture* missing_texture;
 	VkSampler missing_texture_sampler;
@@ -114,16 +186,21 @@ veekay::mat4 Transform::matrix() const {
 	// TODO: Scaling and rotation
 
 	auto t = veekay::mat4::translation(position);
-
-	return t;
+	auto rx = veekay::mat4::rotation({1.0f, 0.0f, 0.0f}, toRadians(rotation.x));
+	auto ry = veekay::mat4::rotation({0.0f, 1.0f, 0.0f}, toRadians(rotation.y));
+	auto rz = veekay::mat4::rotation({0.0f, 0.0f, 1.0f}, toRadians(rotation.z));
+	auto s = veekay::mat4::scaling(scale);
+	return t * ry * rx * rz * s;
 }
 
 veekay::mat4 Camera::view() const {
-	// TODO: Rotation
+    veekay::vec3 front;
+    front.x = cos(toRadians(rotation.y)) * cos(toRadians(rotation.x));
+    front.y = sin(toRadians(rotation.x));
+    front.z = sin(toRadians(rotation.y)) * cos(toRadians(rotation.x));
+    front = veekay::vec3::normalized(front);
 
-	auto t = veekay::mat4::translation(-position);
-
-	return t;
+    return veekay::mat4::lookAt(position, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
 }
 
 veekay::mat4 Camera::view_projection(float aspect_ratio) const {
@@ -314,10 +391,14 @@ void initialize(VkCommandBuffer cmd) {
 			VkDescriptorPoolSize pools[] = {
 				{
 					.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-					.descriptorCount = 8,
+					.descriptorCount = 16,
 				},
 				{
 					.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+					.descriptorCount = 8,
+				},
+				{
+					.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 					.descriptorCount = 8,
 				},
 				{
@@ -356,6 +437,18 @@ void initialize(VkCommandBuffer cmd) {
 					.descriptorCount = 1,
 					.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 				},
+				{
+					.binding = 2,
+					.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+					.descriptorCount = 1,
+					.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+				},
+				{
+					.binding = 3,
+					.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+					.descriptorCount = 1,
+					.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+				}
 			};
 
 			VkDescriptorSetLayoutCreateInfo info{
@@ -436,6 +529,17 @@ void initialize(VkCommandBuffer cmd) {
 		nullptr,
 		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 
+	lighting_uniforms_buffer = new veekay::graphics::Buffer(
+	sizeof(LightingUniforms),
+		nullptr,
+		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+
+	point_lights_buffer = new veekay::graphics::Buffer(
+		sizeof(PointLight) * 10,  // Максимум 10 точечных источников
+		nullptr,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+
+
 	// NOTE: This texture and sampler is used when texture could not be loaded
 	{
 		VkSamplerCreateInfo info{
@@ -471,6 +575,16 @@ void initialize(VkCommandBuffer cmd) {
 				.offset = 0,
 				.range = sizeof(ModelUniforms),
 			},
+			{
+				.buffer = lighting_uniforms_buffer->buffer,
+				.offset = 0,
+				.range = sizeof(LightingUniforms),
+			},
+			{
+				.buffer = point_lights_buffer->buffer,
+				.offset = 0,
+				.range = sizeof(PointLight) * 10,
+			},
 		};
 
 		VkWriteDescriptorSet write_infos[] = {
@@ -492,10 +606,28 @@ void initialize(VkCommandBuffer cmd) {
 				.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
 				.pBufferInfo = &buffer_infos[1],
 			},
+			{
+				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet = descriptor_set,
+				.dstBinding = 2,
+				.dstArrayElement = 0,
+				.descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+				.pBufferInfo = &buffer_infos[2],
+			},
+			{
+				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet = descriptor_set,
+				.dstBinding = 3,
+				.dstArrayElement = 0,
+				.descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+				.pBufferInfo = &buffer_infos[3],
+			},
 		};
 
 		vkUpdateDescriptorSets(device, sizeof(write_infos) / sizeof(write_infos[0]),
-		                       write_infos, 0, nullptr);
+			write_infos, 0, nullptr);
 	}
 
 	// NOTE: Plane mesh initialization
@@ -525,6 +657,28 @@ void initialize(VkCommandBuffer cmd) {
 			VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
 
 		plane_mesh.indices = uint32_t(indices.size());
+	}
+
+	// Wall mesh
+	{
+		std::vector<Vertex> vertices = {
+			{{-5.0f, -3.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}},  // Левый нижний
+		   {{5.0f, -3.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f}},   // Правый нижний
+		   {{5.0f, 3.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 1.0f}},    // Правый верхний
+		   {{-5.0f, 3.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f}}   // Левый верхний
+		};
+
+		std::vector<uint32_t> indices = {
+			0, 1, 2, 2, 3, 0
+		};
+
+		wall_mesh.vertex_buffer = new veekay::graphics::Buffer(
+			vertices.size() * sizeof(Vertex), vertices.data(),
+			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+		wall_mesh.index_buffer = new veekay::graphics::Buffer(
+			indices.size() * sizeof(uint32_t), indices.data(),
+			VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+		wall_mesh.indices = uint32_t(indices.size());
 	}
 
 	// NOTE: Cube mesh initialization
@@ -584,38 +738,133 @@ void initialize(VkCommandBuffer cmd) {
 	// NOTE: Add models to scene
 	models.emplace_back(Model{
 		.mesh = plane_mesh,
-		.transform = Transform{},
-		.albedo_color = veekay::vec3{1.0f, 1.0f, 1.0f}
+		.transform = Transform{
+			.position = {0.0f, 3.0f, 5.0f}
+		},
+		.albedo_color = veekay::vec3{0.8f, 0.8f, 0.8f},
+		.material = {
+			.specular_color = {0.5f, 0.5f, 0.5f},
+			.shininess = 32.0f
+		}
 	});
 
 	models.emplace_back(Model{
-		.mesh = cube_mesh,
+		.mesh = plane_mesh,
 		.transform = Transform{
-			.position = {-2.0f, -0.5f, -1.5f},
+			.position = {0.0f, 3.0f, -5.0f},
+			.rotation = {180.0f, 0.0f, 0.0f}
 		},
-		.albedo_color = veekay::vec3{1.0f, 0.0f, 0.0f}
+		.albedo_color = veekay::vec3{0.9f, 0.9f, 0.9f},
+		.material = {
+			.specular_color = {0.2f, 0.2f, 0.2f},
+			.shininess = 8.0f
+		}
 	});
 
+	//Back wall
+	models.emplace_back(Model{
+	   .mesh = wall_mesh,
+	   .transform = Transform{
+		   .position = {0.0f, 0.0f, 10.0f},
+	   },
+	   .albedo_color = veekay::vec3{0.8f, 0.8f, 0.9f},
+	   .material = {
+		   .specular_color = {0.2f, 0.2f, 0.2f},
+		   .shininess = 16.0f
+	   }
+	});
+
+	// left wall
+	models.emplace_back(Model{
+		.mesh = wall_mesh,
+		.transform = Transform{
+			.position = {5.0f, 0.0f, 5.0f},
+			.rotation = {0.0f, -90.0f, 0.0f}
+		},
+		.albedo_color = veekay::vec3{0.9f, 0.8f, 0.8f},
+		.material = {
+			.specular_color = {0.2f, 0.2f, 0.2f},
+			.shininess = 16.0f
+		}
+	});
+
+	//right wall
+	models.emplace_back(Model{
+		.mesh = wall_mesh,
+		.transform = Transform{
+			.position = {-5.0f, 0.0f, 5.0f},
+			.rotation = {0.0f, 90.0f, 0.0f}
+		},
+		.albedo_color = veekay::vec3{0.8f, 0.9f, 0.8f},
+		.material = {
+			.specular_color = {0.2f, 0.2f, 0.2f},
+			.shininess = 16.0f
+		}
+	});
+
+	// floor cube
 	models.emplace_back(Model{
 		.mesh = cube_mesh,
 		.transform = Transform{
-			.position = {1.5f, -0.5f, -0.5f},
+			.position = {0.0f, 1.0f, 1.0f},
+			.scale = {2.0f, 2.0f, 2.0f}
 		},
-		.albedo_color = veekay::vec3{0.0f, 1.0f, 0.0f}
+		.albedo_color = veekay::vec3{0.9f, 0.9f, 0.9f},
+		.material = {
+			.specular_color = {0.8f, 0.8f, 0.8f},
+			.shininess = 64.0f
+		}
 	});
 
+	// red lamp
 	models.emplace_back(Model{
 		.mesh = cube_mesh,
 		.transform = Transform{
-			.position = {0.0f, -0.5f, 1.0f},
+			.position = {-3.0f, -1.0f, 4.0f},
+			.scale = {1.0f, 1.0f, 1.0f}
 		},
-		.albedo_color = veekay::vec3{0.0f, 0.0f, 1.0f}
+		.albedo_color = veekay::vec3{1.0f, 0.2f, 0.2f},
+		.material = {
+			.specular_color = {1.0f, 1.0f, 1.0f},
+			.shininess = 128.0f
+		}
+	});
+
+	// green lamp
+	models.emplace_back(Model{
+		.mesh = cube_mesh,
+		.transform = Transform{
+			.position = {3.0f, -2.0f, 7.0f},
+			.scale = {1.0f, 1.0f, 1.0f}
+		},
+		.albedo_color = veekay::vec3{0.2f, 1.0f, 0.2f},
+		.material = {
+			.specular_color = {1.0f, 1.0f, 1.0f},
+			.shininess = 128.0f
+		}
+	});
+
+	// blue lamp
+	models.emplace_back(Model{
+		.mesh = cube_mesh,
+		.transform = Transform{
+			.position = {0.0f, -1.5f, 2.0f},
+			.scale = {1.0f, 1.0f, 1.0f}
+		},
+		.albedo_color = veekay::vec3{0.2f, 0.2f, 1.0f},
+		.material = {
+			.specular_color = {1.0f, 1.0f, 1.0f},
+			.shininess = 128.0f
+		}
 	});
 }
 
 // NOTE: Destroy resources here, do not cause leaks in your program!
 void shutdown() {
 	VkDevice& device = veekay::app.vk_device;
+
+	delete point_lights_buffer;
+	delete lighting_uniforms_buffer;
 
 	vkDestroySampler(device, missing_texture_sampler, nullptr);
 	delete missing_texture;
@@ -625,6 +874,9 @@ void shutdown() {
 
 	delete plane_mesh.index_buffer;
 	delete plane_mesh.vertex_buffer;
+
+	delete wall_mesh.index_buffer;
+	delete wall_mesh.vertex_buffer;
 
 	delete model_uniforms_buffer;
 	delete scene_uniforms_buffer;
@@ -639,69 +891,122 @@ void shutdown() {
 }
 
 void update(double time) {
-	ImGui::Begin("Controls:");
-	ImGui::End();
+    ImGui::Begin("Lighting Controls");
 
-	if (!ImGui::IsWindowHovered()) {
-		using namespace veekay::input;
+    if (ImGui::CollapsingHeader("Ambient Light")) {
+        ImGui::ColorEdit3("Ambient Color", &lighting_uniforms.ambient_color.x);
+        ImGui::SliderFloat("Ambient Intensity", &lighting_uniforms.ambient_intensity, 0.0f, 1.0f);
+    }
 
-		if (mouse::isButtonDown(mouse::Button::left)) {
-			auto move_delta = mouse::cursorDelta();
+    if (ImGui::CollapsingHeader("Directional Light")) {
+        ImGui::SliderFloat3("Direction", &lighting_uniforms.directional.direction.x, -1.0f, 1.0f);
+        ImGui::ColorEdit3("Dir Color", &lighting_uniforms.directional.color.x);
+        ImGui::SliderFloat("Dir Intensity", &lighting_uniforms.directional.intensity, 0.0f, 2.0f);
+    }
 
-			// TODO: Use mouse_delta to update camera rotation
-			
-			auto view = camera.view();
+    if (ImGui::CollapsingHeader("Point Lights")) {
+        ImGui::SliderInt("Num Point Lights", &lighting_uniforms.num_point_lights, 0, 3);
 
-			// TODO: Calculate right, up and front from view matrix
-			veekay::vec3 right = {1.0f, 0.0f, 0.0f};
-			veekay::vec3 up = {0.0f, -1.0f, 0.0f};
-			veekay::vec3 front = {0.0f, 0.0f, 1.0f};
+        for (int i = 0; i < lighting_uniforms.num_point_lights && i < 3; ++i) {
+            ImGui::PushID(i);
+            std::string header = "Point Light " + std::to_string(i);
+            if (ImGui::TreeNode(header.c_str())) {
+                ImGui::SliderFloat3("Position", &point_lights[i].position.x, -5.0f, 5.0f);
+                ImGui::ColorEdit3("Color", &point_lights[i].color.x);
+                ImGui::SliderFloat("Intensity", &point_lights[i].intensity, 0.0f, 20.0f);
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+    }
 
-			if (keyboard::isKeyDown(keyboard::Key::w))
-				camera.position += front * 0.1f;
+    if (ImGui::CollapsingHeader("Camera")) {
+        ImGui::Text("Position: %.2f, %.2f, %.2f", camera.position.x, camera.position.y, camera.position.z);
+        ImGui::Text("Rotation: %.2f, %.2f", camera.rotation.x, camera.rotation.y);
+    }
 
-			if (keyboard::isKeyDown(keyboard::Key::s))
-				camera.position -= front * 0.1f;
+    ImGui::End();
 
-			if (keyboard::isKeyDown(keyboard::Key::d))
-				camera.position += right * 0.1f;
+    if (!ImGui::IsWindowHovered() && !ImGui::IsAnyItemActive()) {
+        using namespace veekay::input;
 
-			if (keyboard::isKeyDown(keyboard::Key::a))
-				camera.position -= right * 0.1f;
+        static bool first_mouse = true;
+        static veekay::vec2 last_pos = mouse::cursorPosition();
 
-			if (keyboard::isKeyDown(keyboard::Key::q))
-				camera.position += up * 0.1f;
+        if (mouse::isButtonDown(mouse::Button::left)) {
+            auto current_pos = mouse::cursorPosition();
 
-			if (keyboard::isKeyDown(keyboard::Key::z))
-				camera.position -= up * 0.1f;
-		}
-	}
+            if (first_mouse) {
+                last_pos = current_pos;
+                first_mouse = false;
+            }
 
-	float aspect_ratio = float(veekay::app.window_width) / float(veekay::app.window_height);
-	SceneUniforms scene_uniforms{
-		.view_projection = camera.view_projection(aspect_ratio),
-	};
+            veekay::vec2 delta = current_pos - last_pos;
+            last_pos = current_pos;
 
-	std::vector<ModelUniforms> model_uniforms(models.size());
-	for (size_t i = 0, n = models.size(); i < n; ++i) {
-		const Model& model = models[i];
-		ModelUniforms& uniforms = model_uniforms[i];
+            float sensitivity = 0.1f;
+            camera.rotation.y -= delta.x * sensitivity;
+            camera.rotation.x -= delta.y * sensitivity;
 
-		uniforms.model = model.transform.matrix();
-		uniforms.albedo_color = model.albedo_color;
-	}
+            if (camera.rotation.x > 89.0f) camera.rotation.x = 89.0f;
+            if (camera.rotation.x < -89.0f) camera.rotation.x = -89.0f;
+        } else {
+            first_mouse = true;
+        }
 
-	*(SceneUniforms*)scene_uniforms_buffer->mapped_region = scene_uniforms;
+        auto view = camera.view();
 
-	const size_t alignment =
-		veekay::graphics::Buffer::structureAlignment(sizeof(ModelUniforms));
+        // Вычисление векторов направления из view матрицы
+        veekay::vec3 right = {view[0][0], view[1][0], view[2][0]};
+        veekay::vec3 up = {view[0][1], -view[1][1], view[2][1]};
+        veekay::vec3 front = {view[0][2], view[1][2], view[2][2]};
 
-	for (size_t i = 0, n = model_uniforms.size(); i < n; ++i) {
-		const ModelUniforms& uniforms = model_uniforms[i];
+        float speed = 0.05f;
+        if (keyboard::isKeyDown(keyboard::Key::w))
+            camera.position += front * speed;
+        if (keyboard::isKeyDown(keyboard::Key::s))
+            camera.position -= front * speed;
+        if (keyboard::isKeyDown(keyboard::Key::d))
+            camera.position += right * speed;
+        if (keyboard::isKeyDown(keyboard::Key::a))
+            camera.position -= right * speed;
+        if (keyboard::isKeyDown(keyboard::Key::q))
+            camera.position += up * speed;
+        if (keyboard::isKeyDown(keyboard::Key::z))
+            camera.position -= up * speed;
+    }
 
-		char* const pointer = static_cast<char*>(model_uniforms_buffer->mapped_region) + i * alignment;
-		*reinterpret_cast<ModelUniforms*>(pointer) = uniforms;
-	}
+    lighting_uniforms.view_position = camera.position;
+
+    float aspect_ratio = float(veekay::app.window_width) / float(veekay::app.window_height);
+    SceneUniforms scene_uniforms{
+        .view_projection = camera.view_projection(aspect_ratio),
+    };
+
+    std::vector<ModelUniforms> model_uniforms(models.size());
+    for (size_t i = 0, n = models.size(); i < n; ++i) {
+        const Model& model = models[i];
+        ModelUniforms& uniforms = model_uniforms[i];
+        uniforms.model = model.transform.matrix();
+        uniforms.albedo_color = model.albedo_color;
+        uniforms.specular_color = model.material.specular_color;
+        uniforms.shininess = model.material.shininess;
+    }
+
+    *(SceneUniforms*)scene_uniforms_buffer->mapped_region = scene_uniforms;
+    *(LightingUniforms*)lighting_uniforms_buffer->mapped_region = lighting_uniforms;
+
+    for (int i = 0; i < lighting_uniforms.num_point_lights && i < 3; ++i) {
+        ((PointLight*)point_lights_buffer->mapped_region)[i] = point_lights[i];
+    }
+
+    const size_t alignment =
+        veekay::graphics::Buffer::structureAlignment(sizeof(ModelUniforms));
+    for (size_t i = 0, n = model_uniforms.size(); i < n; ++i) {
+        const ModelUniforms& uniforms = model_uniforms[i];
+        char* const pointer = static_cast<char*>(model_uniforms_buffer->mapped_region) + i * alignment;
+        *reinterpret_cast<ModelUniforms*>(pointer) = uniforms;
+    }
 }
 
 void render(VkCommandBuffer cmd, VkFramebuffer framebuffer) {

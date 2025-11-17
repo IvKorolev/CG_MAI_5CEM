@@ -412,6 +412,29 @@ union mat4 {
 		return result;
 	}
 
+	static mat4 lookAt(const vec3& eye, const vec3& center, const vec3& up) {
+		vec3 f = vec3::normalized(eye - center);
+		vec3 r = vec3::normalized(vec3::cross(f, up));
+		vec3 u = vec3::cross(r, f);
+
+		mat4 result{};
+		result[0][0] = r.x;
+		result[1][0] = r.y;
+		result[2][0] = r.z;
+		result[0][1] = u.x;
+		result[1][1] = u.y;
+		result[2][1] = u.z;
+		result[0][2] = -f.x;
+		result[1][2] = -f.y;
+		result[2][2] = -f.z;
+		result[3][0] = -vec3::dot(r, eye);
+		result[3][1] = -vec3::dot(u, eye);
+		result[3][2] = vec3::dot(f, eye);
+		result[3][3] = 1.0f;
+
+		return result;
+	}
+
 	mat4 operator*(const mat4& other) const {
 		mat4 result{};
 
