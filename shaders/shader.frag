@@ -44,6 +44,8 @@ layout (binding = 3, std430) readonly buffer PointLightsBuffer {
     PointLight point_lights[];
 };
 
+layout (binding = 4) uniform sampler2D albedo_texture;
+
 // Функция расчета освещения по модели Блинн-Фонга
 vec3 calculateBlinnPhong(vec3 light_dir, vec3 light_color, float light_intensity,
                           vec3 normal, vec3 view_dir, vec3 diffuse_color,
@@ -64,8 +66,12 @@ void main() {
     vec3 normal = normalize(f_normal);
     vec3 view_dir = normalize(view_position - f_position);
 
-    // Рассеянное освещение (Ambient)
-    vec3 ambient = ambient_color * ambient_intensity * albedo_color;
+    // НОВОЕ: сэмплируем текстуру
+    vec3 texture_color = texture(albedo_texture, f_uv).rgb;
+    vec3 base_color = texture_color * albedo_color;
+
+        // Рассеянное освещение (Ambient)
+    vec3 ambient = ambient_color * ambient_intensity * base_color;
 
     // Направленное освещение (Directional)
     vec3 dir_light_dir = normalize(-directional.direction);
@@ -75,7 +81,7 @@ void main() {
         directional.intensity,
         normal,
         view_dir,
-        albedo_color,
+        base_color,
         specular_color,
         shininess
     );
@@ -96,7 +102,7 @@ void main() {
             attenuation,
             normal,
             view_dir,
-            albedo_color,
+            base_color,
             specular_color,
             shininess
         );

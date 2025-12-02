@@ -65,7 +65,6 @@ struct MaterialProperties {
     float shininess;
 };
 
-
 struct Mesh {
 	veekay::graphics::Buffer* vertex_buffer;
 	veekay::graphics::Buffer* index_buffer;
@@ -86,6 +85,7 @@ struct Model {
 	Transform transform;
 	veekay::vec3 albedo_color;
 	MaterialProperties material;
+	size_t material_index = 0;
 };
 
 struct Camera {
@@ -155,7 +155,8 @@ inline namespace {
 
 	VkDescriptorPool descriptor_pool;
 	VkDescriptorSetLayout descriptor_set_layout;
-	VkDescriptorSet descriptor_set;
+	//VkDescriptorSet descriptor_set;
+	std::vector<VkDescriptorSet> descriptor_sets;
 
 	VkPipelineLayout pipeline_layout;
 	VkPipeline pipeline;
@@ -174,8 +175,10 @@ inline namespace {
 	veekay::graphics::Texture* missing_texture;
 	VkSampler missing_texture_sampler;
 
-	veekay::graphics::Texture* texture;
-	VkSampler texture_sampler;
+	//veekay::graphics::Texture* texture;
+	//VkSampler texture_sampler;
+	std::vector<veekay::graphics::Texture*> textures;
+	std::vector<VkSampler> texture_samplers;
 }
 
 float toRadians(float degrees) {
@@ -234,9 +237,119 @@ VkShaderModule loadShaderModule(const char* path) {
 	return result;
 }
 
+veekay::graphics::Texture* loadTextureFromFile(VkCommandBuffer cmd, const char* filepath) {
+	std::vector<unsigned char> image_data;
+	unsigned width, height;
+
+	unsigned error = lodepng::decode(image_data, width, height, filepath);
+
+	if (error) {
+		std::cerr << "Failed to load texture from " << filepath << ": "
+				  << lodepng_error_text(error) << "\n";
+		return nullptr;
+	}
+	return new veekay::graphics::Texture(cmd, width, height, VK_FORMAT_R8G8B8A8_UNORM, image_data.data());
+}
+
+VkSampler createTextureSampler(VkDevice device, VkFilter filter, VkSamplerAddressMode addressMode) {
+	VkSamplerCreateInfo sampler_info{
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = filter,
+		.minFilter = filter,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+		.addressModeU = addressMode,
+		.addressModeV = addressMode,
+		.addressModeW = addressMode,
+		.mipLodBias = 0.0f,
+		.anisotropyEnable = VK_TRUE,
+		.maxAnisotropy = 16.0f,
+		.minLod = 0.0f,
+		.maxLod = VK_LOD_CLAMP_NONE,
+	};
+
+	VkSampler sampler;
+	if (vkCreateSampler(device, &sampler_info, nullptr, &sampler) != VK_SUCCESS) {
+		std::cerr << "Failed to create texture sampler\n";
+		return VK_NULL_HANDLE;
+	}
+
+	return sampler;
+}
+
 void initialize(VkCommandBuffer cmd) {
 	VkDevice& device = veekay::app.vk_device;
 	VkPhysicalDevice& physical_device = veekay::app.vk_physical_device;
+
+	// NOTE: This texture and sampler is used when texture could not be loaded
+	{
+		VkSamplerCreateInfo info{
+			.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+			.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+		};
+
+		if (vkCreateSampler(device, &info, nullptr, &missing_texture_sampler) != VK_SUCCESS) {
+			std::cerr << "Failed to create Vulkan texture sampler\n";
+			veekay::app.running = false;
+			return;
+		}
+
+		uint32_t pixels[] = {
+			0xff000000, 0xffff00ff,
+			0xffff00ff, 0xff000000,
+		};
+
+		missing_texture = new veekay::graphics::Texture(cmd, 2, 2,
+		                                                VK_FORMAT_B8G8R8A8_UNORM,
+		                                                pixels);
+
+		{
+			const char* texture_paths[] = {
+				"D:/ClionProjects/veekay/testbed/texture.png",
+				"D:/ClionProjects/veekay/testbed/texture2.png",
+				"D:/ClionProjects/veekay/testbed/texture3.png",
+				"D:/ClionProjects/veekay/testbed/texture4.png"
+			};
+
+			const size_t num_materials = sizeof(texture_paths) / sizeof(texture_paths[0]);
+
+			textures.reserve(num_materials);
+			texture_samplers.reserve(num_materials);
+
+			for (size_t i = 0; i < num_materials; ++i) {
+				veekay::graphics::Texture* loaded_texture = loadTextureFromFile(cmd, texture_paths[i]);
+
+				if (loaded_texture) {
+					VkSampler sampler = createTextureSampler(
+						device,
+						VK_FILTER_LINEAR,
+						VK_SAMPLER_ADDRESS_MODE_REPEAT
+					);
+
+
+					if (sampler == VK_NULL_HANDLE) {
+						veekay::app.running = false;
+						return;
+					}
+
+					textures.push_back(loaded_texture);
+					texture_samplers.push_back(sampler);
+				} else {
+					std::cout << "Using missing_texture for material " << i << "\n";
+					textures.push_back(missing_texture);
+					texture_samplers.push_back(missing_texture_sampler);
+				}
+			}
+
+			if (textures.empty()) {
+				std::cout << "No textures loaded, using default material\n";
+				textures.push_back(missing_texture);
+				texture_samplers.push_back(missing_texture_sampler);
+			}
+
+			std::cout << "Created " << textures.size() << " materials\n";
+		}
+
+	}
 
 	{ // NOTE: Build graphics pipeline
 		vertex_shader_module = loadShaderModule("./shaders/shader.vert.spv");
@@ -409,7 +522,7 @@ void initialize(VkCommandBuffer cmd) {
 			
 			VkDescriptorPoolCreateInfo info{
 				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-				.maxSets = 1,
+				.maxSets = 16,
 				.poolSizeCount = sizeof(pools) / sizeof(pools[0]),
 				.pPoolSizes = pools,
 			};
@@ -448,6 +561,12 @@ void initialize(VkCommandBuffer cmd) {
 					.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 					.descriptorCount = 1,
 					.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+				},
+				{
+					.binding = 4,
+					.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+					.descriptorCount = 1,
+					.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
 				}
 			};
 
@@ -466,15 +585,20 @@ void initialize(VkCommandBuffer cmd) {
 		}
 
 		{
+			const size_t num_materials = textures.size();
+			descriptor_sets.resize(num_materials);
+
+			std::vector<VkDescriptorSetLayout> layouts(num_materials, descriptor_set_layout);
+
 			VkDescriptorSetAllocateInfo info{
 				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
 				.descriptorPool = descriptor_pool,
-				.descriptorSetCount = 1,
-				.pSetLayouts = &descriptor_set_layout,
+				.descriptorSetCount = static_cast<uint32_t>(num_materials),
+				.pSetLayouts = layouts.data(),
 			};
 
-			if (vkAllocateDescriptorSets(device, &info, &descriptor_set) != VK_SUCCESS) {
-				std::cerr << "Failed to create Vulkan descriptor set\n";
+			if (vkAllocateDescriptorSets(device, &info, descriptor_sets.data()) != VK_SUCCESS) {
+				std::cerr << "Failed to create Vulkan descriptor sets\n";
 				veekay::app.running = false;
 				return;
 			}
@@ -540,29 +664,6 @@ void initialize(VkCommandBuffer cmd) {
 		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 
 
-	// NOTE: This texture and sampler is used when texture could not be loaded
-	{
-		VkSamplerCreateInfo info{
-			.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-			.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-		};
-
-		if (vkCreateSampler(device, &info, nullptr, &missing_texture_sampler) != VK_SUCCESS) {
-			std::cerr << "Failed to create Vulkan texture sampler\n";
-			veekay::app.running = false;
-			return;
-		}
-
-		uint32_t pixels[] = {
-			0xff000000, 0xffff00ff,
-			0xffff00ff, 0xff000000,
-		};
-
-		missing_texture = new veekay::graphics::Texture(cmd, 2, 2,
-		                                                VK_FORMAT_B8G8R8A8_UNORM,
-		                                                pixels);
-	}
-
 	{
 		VkDescriptorBufferInfo buffer_infos[] = {
 			{
@@ -587,47 +688,64 @@ void initialize(VkCommandBuffer cmd) {
 			},
 		};
 
-		VkWriteDescriptorSet write_infos[] = {
-			{
-				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-				.dstSet = descriptor_set,
-				.dstBinding = 0,
-				.dstArrayElement = 0,
-				.descriptorCount = 1,
-				.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-				.pBufferInfo = &buffer_infos[0],
-			},
-			{
-				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-				.dstSet = descriptor_set,
-				.dstBinding = 1,
-				.dstArrayElement = 0,
-				.descriptorCount = 1,
-				.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-				.pBufferInfo = &buffer_infos[1],
-			},
-			{
-				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-				.dstSet = descriptor_set,
-				.dstBinding = 2,
-				.dstArrayElement = 0,
-				.descriptorCount = 1,
-				.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-				.pBufferInfo = &buffer_infos[2],
-			},
-			{
-				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-				.dstSet = descriptor_set,
-				.dstBinding = 3,
-				.dstArrayElement = 0,
-				.descriptorCount = 1,
-				.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-				.pBufferInfo = &buffer_infos[3],
-			},
-		};
+		for (size_t mat_idx = 0; mat_idx < descriptor_sets.size(); ++mat_idx) {
+		    VkDescriptorImageInfo image_info{
+		        .sampler = texture_samplers[mat_idx],
+		        .imageView = textures[mat_idx]->view,
+		        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		    };
 
-		vkUpdateDescriptorSets(device, sizeof(write_infos) / sizeof(write_infos[0]),
-			write_infos, 0, nullptr);
+		    VkWriteDescriptorSet write_infos[] = {
+		        {
+		            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		            .dstSet = descriptor_sets[mat_idx],
+		            .dstBinding = 0,
+		            .dstArrayElement = 0,
+		            .descriptorCount = 1,
+		            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		            .pBufferInfo = &buffer_infos[0],
+		        },
+		        {
+		            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		            .dstSet = descriptor_sets[mat_idx],
+		            .dstBinding = 1,
+		            .dstArrayElement = 0,
+		            .descriptorCount = 1,
+		            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+		            .pBufferInfo = &buffer_infos[1],
+		        },
+		        {
+		            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		            .dstSet = descriptor_sets[mat_idx],
+		            .dstBinding = 2,
+		            .dstArrayElement = 0,
+		            .descriptorCount = 1,
+		            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		            .pBufferInfo = &buffer_infos[2],
+		        },
+		        {
+		            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		            .dstSet = descriptor_sets[mat_idx],
+		            .dstBinding = 3,
+		            .dstArrayElement = 0,
+		            .descriptorCount = 1,
+		            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		            .pBufferInfo = &buffer_infos[3],
+		        },
+		        {
+		            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		            .dstSet = descriptor_sets[mat_idx],
+		            .dstBinding = 4,
+		            .dstArrayElement = 0,
+		            .descriptorCount = 1,
+		            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		            .pImageInfo = &image_info,
+		        },
+		    };
+
+		    vkUpdateDescriptorSets(device, sizeof(write_infos) / sizeof(write_infos[0]),
+		        write_infos, 0, nullptr);
+		}
 	}
 
 	// NOTE: Plane mesh initialization
@@ -745,7 +863,8 @@ void initialize(VkCommandBuffer cmd) {
 		.material = {
 			.specular_color = {0.5f, 0.5f, 0.5f},
 			.shininess = 32.0f
-		}
+		},
+		.material_index = 0
 	});
 
 	models.emplace_back(Model{
@@ -758,7 +877,8 @@ void initialize(VkCommandBuffer cmd) {
 		.material = {
 			.specular_color = {0.2f, 0.2f, 0.2f},
 			.shininess = 8.0f
-		}
+		},
+		.material_index = 1
 	});
 
 	//Back wall
@@ -771,7 +891,8 @@ void initialize(VkCommandBuffer cmd) {
 	   .material = {
 		   .specular_color = {0.2f, 0.2f, 0.2f},
 		   .shininess = 16.0f
-	   }
+	   },
+		.material_index = 0
 	});
 
 	// left wall
@@ -785,7 +906,8 @@ void initialize(VkCommandBuffer cmd) {
 		.material = {
 			.specular_color = {0.2f, 0.2f, 0.2f},
 			.shininess = 16.0f
-		}
+		},
+		.material_index = 1
 	});
 
 	//right wall
@@ -799,7 +921,8 @@ void initialize(VkCommandBuffer cmd) {
 		.material = {
 			.specular_color = {0.2f, 0.2f, 0.2f},
 			.shininess = 16.0f
-		}
+		},
+		.material_index = 2
 	});
 
 	// floor cube
@@ -813,7 +936,8 @@ void initialize(VkCommandBuffer cmd) {
 		.material = {
 			.specular_color = {0.8f, 0.8f, 0.8f},
 			.shininess = 64.0f
-		}
+		},
+		.material_index = 3
 	});
 
 	// red lamp
@@ -827,7 +951,8 @@ void initialize(VkCommandBuffer cmd) {
 		.material = {
 			.specular_color = {1.0f, 1.0f, 1.0f},
 			.shininess = 128.0f
-		}
+		},
+		.material_index = 0
 	});
 
 	// green lamp
@@ -841,7 +966,8 @@ void initialize(VkCommandBuffer cmd) {
 		.material = {
 			.specular_color = {1.0f, 1.0f, 1.0f},
 			.shininess = 128.0f
-		}
+		},
+		.material_index = 1
 	});
 
 	// blue lamp
@@ -855,7 +981,8 @@ void initialize(VkCommandBuffer cmd) {
 		.material = {
 			.specular_color = {1.0f, 1.0f, 1.0f},
 			.shininess = 128.0f
-		}
+		},
+		.material_index = 2
 	});
 }
 
@@ -865,6 +992,15 @@ void shutdown() {
 
 	delete point_lights_buffer;
 	delete lighting_uniforms_buffer;
+
+	for (size_t i = 0; i < textures.size(); ++i) {
+		if (textures[i] != missing_texture) {
+			vkDestroySampler(device, texture_samplers[i], nullptr);
+			delete textures[i];
+		}
+	}
+	textures.clear();
+	texture_samplers.clear();
 
 	vkDestroySampler(device, missing_texture_sampler, nullptr);
 	delete missing_texture;
@@ -1053,6 +1189,8 @@ void render(VkCommandBuffer cmd, VkFramebuffer framebuffer) {
 	const size_t model_uniorms_alignment =
 		veekay::graphics::Buffer::structureAlignment(sizeof(ModelUniforms));
 
+	size_t current_material = SIZE_MAX;
+
 	for (size_t i = 0, n = models.size(); i < n; ++i) {
 		const Model& model = models[i];
 		const Mesh& mesh = model.mesh;
@@ -1067,9 +1205,18 @@ void render(VkCommandBuffer cmd, VkFramebuffer framebuffer) {
 			vkCmdBindIndexBuffer(cmd, current_index_buffer, zero_offset, VK_INDEX_TYPE_UINT32);
 		}
 
-		uint32_t offset = i * model_uniorms_alignment;
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-		                    0, 1, &descriptor_set, 1, &offset);
+		size_t material_idx = model.material_index;
+		if (material_idx >= descriptor_sets.size()) {
+			material_idx = 0;
+		}
+
+		if (current_material != model.material_index) {
+			current_material = model.material_index;
+
+			uint32_t offset = i * model_uniorms_alignment;
+			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+				0, 1, &descriptor_sets[current_material], 1, &offset);
+		}
 
 		vkCmdDrawIndexed(cmd, mesh.indices, 1, 0, 0, 0);
 	}
