@@ -34,4 +34,16 @@ struct Texture {
 	~Texture();
 };
 
+struct DepthTexture {
+    uint32_t width;
+    uint32_t height;
+    VkFormat format;
+    VkImage image;
+    VkImageView view;
+    VkDeviceMemory memory;
+
+    DepthTexture(uint32_t width, uint32_t height);
+    ~DepthTexture();
+};
+
 } // namespace veekay::graphics

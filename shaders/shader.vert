@@ -7,9 +7,14 @@ layout (location = 2) in vec2 v_uv;
 layout (location = 0) out vec3 f_position;
 layout (location = 1) out vec3 f_normal;
 layout (location = 2) out vec2 f_uv;
+layout (location = 3) out vec4 f_shadow_coord;
 
 layout (binding = 0, std140) uniform SceneUniforms {
     mat4 view_projection;
+};
+
+layout (binding = 6, std140) uniform ShadowUniforms {
+    mat4 light_view_projection;
 };
 
 layout (binding = 1, std140) uniform ModelUniforms {
@@ -30,5 +35,12 @@ void main() {
 
     f_uv = v_uv;
 
+    // Calculate shadow coordinates
+    vec4 shadow_pos = light_view_projection * world_pos;
+
+    // Vulkan NDC correction: [0, 1] range
+    f_shadow_coord.xy = shadow_pos.xy * 0.5 + 0.5;  // [-1,1] → [0,1]
+    f_shadow_coord.z = shadow_pos.z;                 // Already [0,1] in Vulkan
+    f_shadow_coord.w = shadow_pos.w;
     gl_Position = view_projection * world_pos;
 }

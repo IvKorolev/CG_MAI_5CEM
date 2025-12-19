@@ -161,9 +161,20 @@ int veekay::run(const veekay::ApplicationInfo& app_info) {
 		auto physical_device = selector_result.value();
 
 		{
-			vkb::DeviceBuilder device_builder(physical_device);
+			// vkb::DeviceBuilder device_builder(physical_device);
+			//
+			// auto result = device_builder.build();
 
-			auto result = device_builder.build();
+
+			VkPhysicalDeviceDynamicRenderingFeatures dynamic_rendering_feature{
+				.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+				.dynamicRendering = VK_TRUE,
+			};
+
+			vkb::DeviceBuilder device_builder(physical_device);
+			auto result = device_builder
+				.add_pNext(&dynamic_rendering_feature)
+				.build();
 
 			if (!result) {
 				std::cerr << result.error().message() << '\n';
