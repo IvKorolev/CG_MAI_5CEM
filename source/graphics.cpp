@@ -367,6 +367,87 @@ Texture::~Texture() {
 	vkDestroyImage(device, image, nullptr);
 }
 
+DepthTexture::DepthTexture(uint32_t width, uint32_t height)
+    : width{width}, height{height}, format{VK_FORMAT_D32_SFLOAT} {
+    VkDevice& device = veekay::app.vk_device;
+    VkPhysicalDevice& physical_device = veekay::app.vk_physical_device;
+
+    VkImageCreateInfo info{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = format,
+        .extent = {
+            .width = width,
+            .height = height,
+            .depth = 1,
+        },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+
+    if (vkCreateImage(device, &info, nullptr, &image) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to create depth image");
+    }
+
+    VkMemoryRequirements requirements;
+    vkGetImageMemoryRequirements(device, image, &requirements);
+    VkPhysicalDeviceMemoryProperties properties;
+    vkGetPhysicalDeviceMemoryProperties(physical_device, &properties);
+
+    const VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    uint32_t index = std::numeric_limits<uint32_t>::max();
+    for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
+        const VkMemoryType& type = properties.memoryTypes[i];
+        if ((requirements.memoryTypeBits & (1 << i)) &&
+            (type.propertyFlags & flags) == flags) {
+            index = i;
+            break;
+        }
+    }
+
+    VkMemoryAllocateInfo alloc_info{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = requirements.size,
+        .memoryTypeIndex = index,
+    };
+
+    if (vkAllocateMemory(device, &alloc_info, nullptr, &memory) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to allocate depth image memory");
+    }
+
+    vkBindImageMemory(device, image, memory, 0);
+
+    VkImageViewCreateInfo view_info{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = format,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        },
+    };
+
+    if (vkCreateImageView(device, &view_info, nullptr, &view) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to create depth image view");
+    }
+}
+
+DepthTexture::~DepthTexture() {
+    VkDevice& device = veekay::app.vk_device;
+    vkFreeMemory(device, memory, nullptr);
+    vkDestroyImageView(device, view, nullptr);
+    vkDestroyImage(device, image, nullptr);
+}
+
 void init() {
 	VkDevice& device = veekay::app.vk_device;
 	VkPhysicalDevice& physical_device = veekay::app.vk_physical_device;

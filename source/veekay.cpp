@@ -123,7 +123,7 @@ int veekay::run(const veekay::ApplicationInfo& app_info) {
 	{ // NOTE: Initialize Vulkan: grab device and create swapchain
 		vkb::InstanceBuilder instance_builder;
 
-		auto builder_result = instance_builder.require_api_version(1, 2, 0)
+		auto builder_result = instance_builder.require_api_version(1, 3, 0)
 		                                      .request_validation_layers()
 		                                      .use_default_debug_messenger()
 		                                      .build();
@@ -161,9 +161,20 @@ int veekay::run(const veekay::ApplicationInfo& app_info) {
 		auto physical_device = selector_result.value();
 
 		{
-			vkb::DeviceBuilder device_builder(physical_device);
+			// vkb::DeviceBuilder device_builder(physical_device);
+			//
+			// auto result = device_builder.build();
 
-			auto result = device_builder.build();
+
+			VkPhysicalDeviceDynamicRenderingFeatures dynamic_rendering_feature{
+				.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+				.dynamicRendering = VK_TRUE,
+			};
+
+			vkb::DeviceBuilder device_builder(physical_device);
+			auto result = device_builder
+				.add_pNext(&dynamic_rendering_feature)
+				.build();
 
 			if (!result) {
 				std::cerr << result.error().message() << '\n';
@@ -176,7 +187,7 @@ int veekay::run(const veekay::ApplicationInfo& app_info) {
 			vk_physical_device = device.physical_device;
 
 			auto queue_type = vkb::QueueType::graphics;
-			
+
 			vk_graphics_queue = device.get_queue(queue_type).value();
 			vk_graphics_queue_family = device.get_queue_index(queue_type).value();
 		}

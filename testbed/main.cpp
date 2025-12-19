@@ -60,6 +60,10 @@ struct LightingUniforms {
     int _pad4;
 };
 
+struct ShadowUniforms {
+    veekay::mat4 light_view_projection;
+};
+
 struct MaterialProperties {
     veekay::vec3 specular_color;
     float shininess;
@@ -155,7 +159,6 @@ inline namespace {
 
 	VkDescriptorPool descriptor_pool;
 	VkDescriptorSetLayout descriptor_set_layout;
-	//VkDescriptorSet descriptor_set;
 	std::vector<VkDescriptorSet> descriptor_sets;
 
 	VkPipelineLayout pipeline_layout;
@@ -175,10 +178,22 @@ inline namespace {
 	veekay::graphics::Texture* missing_texture;
 	VkSampler missing_texture_sampler;
 
-	//veekay::graphics::Texture* texture;
-	//VkSampler texture_sampler;
 	std::vector<veekay::graphics::Texture*> textures;
 	std::vector<VkSampler> texture_samplers;
+
+	// Shadow mapping resources
+	constexpr uint32_t SHADOW_MAP_SIZE = 4096;
+	veekay::graphics::DepthTexture* shadow_map;
+	VkSampler shadow_sampler;
+	VkShaderModule shadow_vertex_shader;
+	VkDescriptorSetLayout shadow_descriptor_layout;
+	VkDescriptorSet shadow_descriptor_set;
+	VkPipelineLayout shadow_pipeline_layout;
+	VkPipeline shadow_pipeline;
+	// Dynamic Rendering function pointers
+	PFN_vkCmdBeginRenderingKHR vkCmdBeginRenderingKHR = nullptr;
+	PFN_vkCmdEndRenderingKHR vkCmdEndRenderingKHR = nullptr;
+	veekay::graphics::Buffer* shadow_uniforms_buffer;
 }
 
 float toRadians(float degrees) {
@@ -280,6 +295,20 @@ void initialize(VkCommandBuffer cmd) {
 	VkDevice& device = veekay::app.vk_device;
 	VkPhysicalDevice& physical_device = veekay::app.vk_physical_device;
 
+	// ЗАГРУЗКА DYNAMIC RENDERING
+	vkCmdBeginRenderingKHR = reinterpret_cast<PFN_vkCmdBeginRenderingKHR>(
+		vkGetDeviceProcAddr(device, "vkCmdBeginRendering")
+	);
+	vkCmdEndRenderingKHR = reinterpret_cast<PFN_vkCmdEndRenderingKHR>(
+		vkGetDeviceProcAddr(device, "vkCmdEndRendering")
+	);
+
+	if (!vkCmdBeginRenderingKHR || !vkCmdEndRenderingKHR) {
+		std::cerr << "Failed to load dynamic rendering functions!" << std::endl;
+		veekay::app.running = false;
+		return;
+	}
+
 	// NOTE: This texture and sampler is used when texture could not be loaded
 	{
 		VkSamplerCreateInfo info{
@@ -350,6 +379,45 @@ void initialize(VkCommandBuffer cmd) {
 		}
 
 	}
+
+	// === SHADOW MAP INITIALIZATION ===
+	shadow_map = new veekay::graphics::DepthTexture(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+
+	// Create shadow sampler with comparison
+	VkSamplerCreateInfo shadow_sampler_info{
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_LINEAR,
+		.minFilter = VK_FILTER_LINEAR,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.compareEnable = VK_TRUE,
+		.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+		.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+	};
+
+	if (vkCreateSampler(device, &shadow_sampler_info, nullptr, &shadow_sampler) != VK_SUCCESS) {
+		std::cerr << "Failed to create shadow sampler\n";
+		veekay::app.running = false;
+		return;
+	}
+
+	// Load shadow shaders
+	shadow_vertex_shader = loadShaderModule("./shaders/shadow.vert.spv");
+
+	if (!shadow_vertex_shader) {
+		std::cerr << "Failed to load shadow shaders\n";
+		veekay::app.running = false;
+		return;
+	}
+
+	// Create shadow uniform buffer
+	shadow_uniforms_buffer = new veekay::graphics::Buffer(
+		sizeof(ShadowUniforms),
+		nullptr,
+		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+	);
 
 	{ // NOTE: Build graphics pipeline
 		vertex_shader_module = loadShaderModule("./shaders/shader.vert.spv");
@@ -504,25 +572,25 @@ void initialize(VkCommandBuffer cmd) {
 			VkDescriptorPoolSize pools[] = {
 				{
 					.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-					.descriptorCount = 16,
+					.descriptorCount = 32,
 				},
 				{
 					.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-					.descriptorCount = 8,
+					.descriptorCount = 16,
 				},
 				{
 					.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-					.descriptorCount = 8,
+					.descriptorCount = 16,
 				},
 				{
 					.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-					.descriptorCount = 8,
+					.descriptorCount = 32,
 				}
 			};
 			
 			VkDescriptorPoolCreateInfo info{
 				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-				.maxSets = 16,
+				.maxSets = 32,
 				.poolSizeCount = sizeof(pools) / sizeof(pools[0]),
 				.pPoolSizes = pools,
 			};
@@ -567,7 +635,19 @@ void initialize(VkCommandBuffer cmd) {
 					.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					.descriptorCount = 1,
 					.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-				}
+				},
+				{
+					.binding = 5,
+					.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+					.descriptorCount = 1,
+					.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+				},
+				{
+					.binding = 6,
+					.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+					.descriptorCount = 1,
+					.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				},
 			};
 
 			VkDescriptorSetLayoutCreateInfo info{
@@ -695,6 +775,18 @@ void initialize(VkCommandBuffer cmd) {
 		        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 		    };
 
+			VkDescriptorImageInfo shadow_image_info{
+				.sampler = shadow_sampler,
+				.imageView = shadow_map->view,
+				.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			};
+
+			VkDescriptorBufferInfo shadow_uniform_info{
+				.buffer = shadow_uniforms_buffer->buffer,
+				.offset = 0,
+				.range = sizeof(ShadowUniforms),
+			};
+
 		    VkWriteDescriptorSet write_infos[] = {
 		        {
 		            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -741,11 +833,238 @@ void initialize(VkCommandBuffer cmd) {
 		            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		            .pImageInfo = &image_info,
 		        },
+				{
+					.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+					.dstSet = descriptor_sets[mat_idx],
+					.dstBinding = 5,
+					.descriptorCount = 1,
+					.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+					.pImageInfo = &shadow_image_info,
+				},
+				{
+					.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+					.dstSet = descriptor_sets[mat_idx],
+					.dstBinding = 6,
+					.descriptorCount = 1,
+					.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+					.pBufferInfo = &shadow_uniform_info,
+				},
 		    };
 
 		    vkUpdateDescriptorSets(device, sizeof(write_infos) / sizeof(write_infos[0]),
 		        write_infos, 0, nullptr);
 		}
+
+		// SHADOW PIPELINE SETUP
+		{
+		    // Shadow descriptor layout
+		    VkDescriptorSetLayoutBinding shadow_bindings[] = {
+		        {
+		            .binding = 0,
+		            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		            .descriptorCount = 1,
+		            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+		        },
+		        {
+		            .binding = 1,
+		            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+		            .descriptorCount = 1,
+		            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+		        },
+		    };
+
+		    VkDescriptorSetLayoutCreateInfo shadow_layout_info{
+		        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		        .bindingCount = 2,
+		        .pBindings = shadow_bindings,
+		    };
+
+		    if (vkCreateDescriptorSetLayout(device, &shadow_layout_info, nullptr,
+		                                    &shadow_descriptor_layout) != VK_SUCCESS) {
+		        std::cerr << "Failed to create shadow descriptor layout\n";
+		        veekay::app.running = false;
+		        return;
+		    }
+
+		    // Allocate shadow descriptor set
+		    VkDescriptorSetAllocateInfo shadow_alloc_info{
+		        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+		        .descriptorPool = descriptor_pool,
+		        .descriptorSetCount = 1,
+		        .pSetLayouts = &shadow_descriptor_layout,
+		    };
+
+		    if (vkAllocateDescriptorSets(device, &shadow_alloc_info, &shadow_descriptor_set) != VK_SUCCESS) {
+		        std::cerr << "Failed to allocate shadow descriptor set\n";
+		        veekay::app.running = false;
+		        return;
+		    }
+
+		    // Update shadow descriptor set
+		    VkDescriptorBufferInfo shadow_buffer_info{
+		        .buffer = shadow_uniforms_buffer->buffer,
+		        .offset = 0,
+		        .range = sizeof(ShadowUniforms),
+		    };
+
+		    VkDescriptorBufferInfo model_buffer_info{
+		        .buffer = model_uniforms_buffer->buffer,
+		        .offset = 0,
+		        .range = sizeof(ModelUniforms),
+		    };
+
+		    VkWriteDescriptorSet shadow_writes[] = {
+		        {
+		            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		            .dstSet = shadow_descriptor_set,
+		            .dstBinding = 0,
+		            .descriptorCount = 1,
+		            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		            .pBufferInfo = &shadow_buffer_info,
+		        },
+		        {
+		            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		            .dstSet = shadow_descriptor_set,
+		            .dstBinding = 1,
+		            .descriptorCount = 1,
+		            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+		            .pBufferInfo = &model_buffer_info,
+		        },
+		    };
+
+		    vkUpdateDescriptorSets(device, 2, shadow_writes, 0, nullptr);
+
+		    // Shadow pipeline layout
+		    VkPipelineLayoutCreateInfo shadow_pipeline_layout_info{
+		        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+		        .setLayoutCount = 1,
+		        .pSetLayouts = &shadow_descriptor_layout,
+		    };
+
+		    if (vkCreatePipelineLayout(device, &shadow_pipeline_layout_info, nullptr,
+		                               &shadow_pipeline_layout) != VK_SUCCESS) {
+		        std::cerr << "Failed to create shadow pipeline layout\n";
+		        veekay::app.running = false;
+		        return;
+		    }
+
+		    // Shadow pipeline
+		    VkPipelineShaderStageCreateInfo shadow_stages[] = {
+		        {
+		            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+		            .stage = VK_SHADER_STAGE_VERTEX_BIT,
+		            .module = shadow_vertex_shader,
+		            .pName = "main",
+		        },
+		    };
+
+		    VkVertexInputBindingDescription shadow_binding{
+		        .binding = 0,
+		        .stride = sizeof(Vertex),
+		        .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+		    };
+
+		    VkVertexInputAttributeDescription shadow_attribute{
+		        .location = 0,
+		        .binding = 0,
+		        .format = VK_FORMAT_R32G32B32_SFLOAT,
+		        .offset = offsetof(Vertex, position),
+		    };
+
+		    VkPipelineVertexInputStateCreateInfo shadow_input_info{
+		        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+		        .vertexBindingDescriptionCount = 1,
+		        .pVertexBindingDescriptions = &shadow_binding,
+		        .vertexAttributeDescriptionCount = 1,
+		        .pVertexAttributeDescriptions = &shadow_attribute,
+		    };
+
+		    VkPipelineInputAssemblyStateCreateInfo shadow_assembly{
+		        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+		        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+		    };
+
+		    VkViewport shadow_viewport{
+		        .x = 0.0f,
+		        .y = 0.0f,
+		        .width = static_cast<float>(SHADOW_MAP_SIZE),
+		        .height = static_cast<float>(SHADOW_MAP_SIZE),
+		        .minDepth = 0.0f,
+		        .maxDepth = 1.0f,
+		    };
+
+		    VkRect2D shadow_scissor{
+		        .offset = {0, 0},
+		        .extent = {SHADOW_MAP_SIZE, SHADOW_MAP_SIZE},
+		    };
+
+		    VkPipelineViewportStateCreateInfo shadow_viewport_info{
+		        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+		        .viewportCount = 1,
+		        .pViewports = &shadow_viewport,
+		        .scissorCount = 1,
+		        .pScissors = &shadow_scissor,
+		    };
+
+		    VkPipelineRasterizationStateCreateInfo shadow_raster{
+		        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+		        .polygonMode = VK_POLYGON_MODE_FILL,
+		        .cullMode = VK_CULL_MODE_FRONT_BIT,
+		        .frontFace = VK_FRONT_FACE_CLOCKWISE,
+		        .depthBiasEnable = VK_TRUE,
+		        .depthBiasConstantFactor = 1.25f,
+		        .depthBiasClamp = 0.0f,
+		        .depthBiasSlopeFactor = 1.75f,
+		        .lineWidth = 1.0f,
+		    };
+
+		    VkPipelineMultisampleStateCreateInfo shadow_multisample{
+		        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+		        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+		    };
+
+		    VkPipelineDepthStencilStateCreateInfo shadow_depth{
+		        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+		        .depthTestEnable = VK_TRUE,
+		        .depthWriteEnable = VK_TRUE,
+		        .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+		    };
+
+		    VkPipelineColorBlendStateCreateInfo shadow_blend{
+		        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+		        .attachmentCount = 0,
+		    };
+
+			//ФОРМАТ ДЛЯ DYNAMIC RENDERING
+			VkPipelineRenderingCreateInfoKHR shadow_rendering_info{
+				.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR,
+				.colorAttachmentCount = 0,
+				.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT,
+			};
+
+		    VkGraphicsPipelineCreateInfo shadow_pipeline_info{
+		        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+		    	.pNext = &shadow_rendering_info,
+		    	.stageCount = 1,
+		        .pStages = shadow_stages,
+		        .pVertexInputState = &shadow_input_info,
+		        .pInputAssemblyState = &shadow_assembly,
+		        .pViewportState = &shadow_viewport_info,
+		        .pRasterizationState = &shadow_raster,
+		        .pMultisampleState = &shadow_multisample,
+		        .pDepthStencilState = &shadow_depth,
+		        .pColorBlendState = &shadow_blend,
+		        .layout = shadow_pipeline_layout,
+		    };
+
+		    if (vkCreateGraphicsPipelines(device, nullptr, 1, &shadow_pipeline_info,
+		                                  nullptr, &shadow_pipeline) != VK_SUCCESS) {
+		        std::cerr << "Failed to create shadow pipeline\n";
+		        veekay::app.running = false;
+		        return;
+		    }
+		}
+
 	}
 
 	// NOTE: Plane mesh initialization
@@ -756,10 +1075,10 @@ void initialize(VkCommandBuffer cmd) {
 		//  |       \  |
 		// (v3)------(v2)
 		std::vector<Vertex> vertices = {
-			{{-5.0f, 0.0f, 5.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f}},
-			{{5.0f, 0.0f, 5.0f}, {0.0f, -1.0f, 0.0f}, {1.0f, 0.0f}},
-			{{5.0f, 0.0f, -5.0f}, {0.0f, -1.0f, 0.0f}, {1.0f, 1.0f}},
-			{{-5.0f, 0.0f, -5.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 1.0f}},
+			{{-5.0f, 0.0f, 5.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}},
+			{{5.0f, 0.0f, 5.0f}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f}},
+			{{5.0f, 0.0f, -5.0f}, {0.0f, 1.0f, 0.0f}, {1.0f, 1.0f}},
+			{{-5.0f, 0.0f, -5.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f}},
 		};
 
 		std::vector<uint32_t> indices = {
@@ -802,25 +1121,25 @@ void initialize(VkCommandBuffer cmd) {
 	// NOTE: Cube mesh initialization
 	{
 		std::vector<Vertex> vertices = {
-			{{-0.5f, -0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f}},
-			{{+0.5f, -0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {1.0f, 0.0f}},
-			{{+0.5f, +0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {1.0f, 1.0f}},
-			{{-0.5f, +0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {0.0f, 1.0f}},
+			{{-0.5f, -0.5f, -0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}},
+			{{+0.5f, -0.5f, -0.5f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f}},
+			{{+0.5f, +0.5f, -0.5f}, {0.0f, 0.0f, 1.0f}, {1.0f, 1.0f}},
+			{{-0.5f, +0.5f, -0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f}},
 
-			{{+0.5f, -0.5f, -0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-			{{+0.5f, -0.5f, +0.5f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f}},
-			{{+0.5f, +0.5f, +0.5f}, {1.0f, 0.0f, 0.0f}, {1.0f, 1.0f}},
-			{{+0.5f, +0.5f, -0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f}},
+			{{+0.5f, -0.5f, -0.5f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
+			{{+0.5f, -0.5f, +0.5f}, {-1.0f, 0.0f, 0.0f}, {1.0f, 0.0f}},
+			{{+0.5f, +0.5f, +0.5f}, {-1.0f, 0.0f, 0.0f}, {1.0f, 1.0f}},
+			{{+0.5f, +0.5f, -0.5f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f}},
 
-			{{+0.5f, -0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}},
-			{{-0.5f, -0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f}},
-			{{-0.5f, +0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {1.0f, 1.0f}},
-			{{+0.5f, +0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f}},
+			{{+0.5f, -0.5f, +0.5f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f}},
+			{{-0.5f, -0.5f, +0.5f}, {0.0f, 0.0f, -1.0f}, {1.0f, 0.0f}},
+			{{-0.5f, +0.5f, +0.5f}, {0.0f, 0.0f, -1.0f}, {1.0f, 1.0f}},
+			{{+0.5f, +0.5f, +0.5f}, {0.0f, 0.0f, -1.0f}, {0.0f, 1.0f}},
 
-			{{-0.5f, -0.5f, +0.5f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-			{{-0.5f, -0.5f, -0.5f}, {-1.0f, 0.0f, 0.0f}, {1.0f, 0.0f}},
-			{{-0.5f, +0.5f, -0.5f}, {-1.0f, 0.0f, 0.0f}, {1.0f, 1.0f}},
-			{{-0.5f, +0.5f, +0.5f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f}},
+			{{-0.5f, -0.5f, +0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
+			{{-0.5f, -0.5f, -0.5f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f}},
+			{{-0.5f, +0.5f, -0.5f}, {1.0f, 0.0f, 0.0f}, {1.0f, 1.0f}},
+			{{-0.5f, +0.5f, +0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f}},
 
 			{{-0.5f, -0.5f, +0.5f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f}},
 			{{+0.5f, -0.5f, +0.5f}, {0.0f, -1.0f, 0.0f}, {1.0f, 0.0f}},
@@ -882,18 +1201,18 @@ void initialize(VkCommandBuffer cmd) {
 	});
 
 	//Back wall
-	models.emplace_back(Model{
-	   .mesh = wall_mesh,
-	   .transform = Transform{
-		   .position = {0.0f, 0.0f, 10.0f},
-	   },
-	   .albedo_color = veekay::vec3{0.8f, 0.8f, 0.9f},
-	   .material = {
-		   .specular_color = {0.2f, 0.2f, 0.2f},
-		   .shininess = 16.0f
-	   },
-		.material_index = 0
-	});
+	 models.emplace_back(Model{
+	    .mesh = wall_mesh,
+	    .transform = Transform{
+	 	   .position = {0.0f, 0.0f, 10.0f},
+	    },
+	    .albedo_color = veekay::vec3{0.8f, 0.8f, 0.9f},
+	    .material = {
+	 	   .specular_color = {0.2f, 0.2f, 0.2f},
+	 	   .shininess = 16.0f
+	    },
+	 	.material_index = 0
+	 });
 
 	// left wall
 	models.emplace_back(Model{
@@ -1024,6 +1343,15 @@ void shutdown() {
 	vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
 	vkDestroyShaderModule(device, fragment_shader_module, nullptr);
 	vkDestroyShaderModule(device, vertex_shader_module, nullptr);
+
+	// Clean up shadow resources
+	vkDestroySampler(device, shadow_sampler, nullptr);
+	vkDestroyPipeline(device, shadow_pipeline, nullptr);
+	vkDestroyPipelineLayout(device, shadow_pipeline_layout, nullptr);
+	vkDestroyDescriptorSetLayout(device, shadow_descriptor_layout, nullptr);
+	vkDestroyShaderModule(device, shadow_vertex_shader, nullptr);
+	delete shadow_map;
+	delete shadow_uniforms_buffer;
 }
 
 void update(double time) {
@@ -1146,83 +1474,211 @@ void update(double time) {
 }
 
 void render(VkCommandBuffer cmd, VkFramebuffer framebuffer) {
-	vkResetCommandBuffer(cmd, 0);
+    vkResetCommandBuffer(cmd, 0);
 
-	{ // NOTE: Start recording rendering commands
-		VkCommandBufferBeginInfo info{
-			.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-			.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-		};
+    VkCommandBufferBeginInfo info{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    vkBeginCommandBuffer(cmd, &info);
 
-		vkBeginCommandBuffer(cmd, &info);
-	}
+    // SHADOW PASS
+    {
+        // Calculate light view-projection matrix
+        veekay::vec3 light_dir = veekay::vec3::normalized(lighting_uniforms.directional.direction);
+        veekay::vec3 light_pos = light_dir * -20.0f;
+        veekay::vec3 light_target = {0.0f, 0.0f, 0.0f};
+        veekay::mat4 light_view = veekay::mat4::lookAt(light_pos, light_target, {0.0f, 1.0f, 0.0f});
 
-	{ // NOTE: Use current swapchain framebuffer and clear it
-		VkClearValue clear_color{.color = {{0.1f, 0.1f, 0.1f, 1.0f}}};
-		VkClearValue clear_depth{.depthStencil = {1.0f, 0}};
+        float ortho_size = 100.0f;
+        float near_plane = 0.1f;
+        float far_plane = 50.0f;
 
-		VkClearValue clear_values[] = {clear_color, clear_depth};
+        veekay::mat4 light_projection{};
+        light_projection[0][0] = 1.0f / ortho_size;
+        light_projection[1][1] = -1.0f / ortho_size;
+        light_projection[2][2] = 1.0f / (far_plane - near_plane);
+        light_projection[3][2] = -near_plane / (far_plane - near_plane);
+        light_projection[3][3] = 1.0f;
 
-		VkRenderPassBeginInfo info{
-			.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-			.renderPass = veekay::app.vk_render_pass,
-			.framebuffer = framebuffer,
-			.renderArea = {
-				.extent = {
-					veekay::app.window_width,
-					veekay::app.window_height
-				},
+        veekay::mat4 light_vp = light_view * light_projection;
+
+        ShadowUniforms shadow_uniforms{.light_view_projection = light_vp};
+        std::copy(reinterpret_cast<uint8_t*>(&shadow_uniforms),
+                  reinterpret_cast<uint8_t*>(&shadow_uniforms) + sizeof(ShadowUniforms),
+                  static_cast<uint8_t*>(shadow_uniforms_buffer->mapped_region));
+
+        // ===== TRANSITION ПЕРЕД SHADOW PASS =====
+    	static bool first_shadow_frame = true;
+
+    	VkImageMemoryBarrier to_depth_attachment{
+    		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = first_shadow_frame ? VkAccessFlags(0) : VkAccessFlags(VK_ACCESS_SHADER_READ_BIT),
+			.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			.oldLayout = first_shadow_frame ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = shadow_map->image,
+			.subresourceRange = {
+    			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+				.baseMipLevel = 0,
+				.levelCount = 1,
+				.baseArrayLayer = 0,
+				.layerCount = 1,
 			},
-			.clearValueCount = 2,
-			.pClearValues = clear_values,
 		};
 
-		vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
-	}
+    	vkCmdPipelineBarrier(
+			cmd,
+			first_shadow_frame ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+			0, 0, nullptr, 0, nullptr, 1, &to_depth_attachment
+		);
 
-	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-	VkDeviceSize zero_offset = 0;
+    	first_shadow_frame = false;
 
-	VkBuffer current_vertex_buffer = VK_NULL_HANDLE;
-	VkBuffer current_index_buffer = VK_NULL_HANDLE;
+        // ===== BEGIN DYNAMIC RENDERING FOR SHADOW PASS =====
+        VkClearValue shadow_clear;
+        shadow_clear.depthStencil = {1.0f, 0};
 
-	const size_t model_uniorms_alignment =
-		veekay::graphics::Buffer::structureAlignment(sizeof(ModelUniforms));
+        VkRenderingAttachmentInfoKHR shadow_depth_attachment{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR,
+            .imageView = shadow_map->view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = shadow_clear,
+        };
 
-	size_t current_material = SIZE_MAX;
+        VkRenderingInfoKHR shadow_rendering_info{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO_KHR,
+            .renderArea{
+                .offset = {0, 0},
+                .extent = {SHADOW_MAP_SIZE, SHADOW_MAP_SIZE},
+            },
+            .layerCount = 1,
+            .pDepthAttachment = &shadow_depth_attachment,
+        };
 
-	for (size_t i = 0, n = models.size(); i < n; ++i) {
-		const Model& model = models[i];
-		const Mesh& mesh = model.mesh;
+        vkCmdBeginRenderingKHR(cmd, &shadow_rendering_info);
+    	vkCmdSetDepthBias(cmd, 1.25f, 0.0f, 5.0f);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_pipeline);
 
-		if (current_vertex_buffer != mesh.vertex_buffer->buffer) {
-			current_vertex_buffer = mesh.vertex_buffer->buffer;
-			vkCmdBindVertexBuffers(cmd, 0, 1, &current_vertex_buffer, &zero_offset);
-		}
+        const size_t model_uniforms_alignment = veekay::graphics::Buffer::structureAlignment(sizeof(ModelUniforms));
+        for (size_t i = 0; i < models.size(); ++i) {
+            const Model& model = models[i];
 
-		if (current_index_buffer != mesh.index_buffer->buffer) {
-			current_index_buffer = mesh.index_buffer->buffer;
-			vkCmdBindIndexBuffer(cmd, current_index_buffer, zero_offset, VK_INDEX_TYPE_UINT32);
-		}
+            ModelUniforms model_uniforms{
+                .model = model.transform.matrix(),
+                .albedo_color = model.albedo_color,
+                .specular_color = model.material.specular_color,
+                .shininess = model.material.shininess,
+            };
 
-		size_t material_idx = model.material_index;
-		if (material_idx >= descriptor_sets.size()) {
-			material_idx = 0;
-		}
+            uint32_t dynamic_offset = i * model_uniforms_alignment;
+            std::copy(
+                reinterpret_cast<uint8_t*>(&model_uniforms),
+                reinterpret_cast<uint8_t*>(&model_uniforms) + sizeof(ModelUniforms),
+                static_cast<uint8_t*>(model_uniforms_buffer->mapped_region) + dynamic_offset
+            );
 
-		if (current_material != model.material_index) {
-			current_material = model.material_index;
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                shadow_pipeline_layout, 0, 1, &shadow_descriptor_set, 1, &dynamic_offset);
 
-			uint32_t offset = i * model_uniorms_alignment;
-			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-				0, 1, &descriptor_sets[current_material], 1, &offset);
-		}
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &model.mesh.vertex_buffer->buffer, &offset);
+            vkCmdBindIndexBuffer(cmd, model.mesh.index_buffer->buffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, model.mesh.indices, 1, 0, 0, 0);
+        }
 
-		vkCmdDrawIndexed(cmd, mesh.indices, 1, 0, 0, 0);
-	}
+        vkCmdEndRenderingKHR(cmd);
+    }
 
-	vkCmdEndRenderPass(cmd);
-	vkEndCommandBuffer(cmd);
+    //TRANSITION: SHADOW MAP to SHADER READ
+    VkImageMemoryBarrier shadow_to_shader_read{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = shadow_map->image,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        },
+    };
+
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &shadow_to_shader_read
+    );
+
+    // ===== MAIN PASS =====
+    {
+        VkClearValue clear_color{.color = {{0.1f, 0.1f, 0.1f, 1.0f}}};
+        VkClearValue clear_depth{.depthStencil = {1.0f, 0}};
+        VkClearValue clear_values[] = {clear_color, clear_depth};
+
+        VkRenderPassBeginInfo info{
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = veekay::app.vk_render_pass,
+            .framebuffer = framebuffer,
+            .renderArea = {
+                .extent = {veekay::app.window_width, veekay::app.window_height},
+            },
+            .clearValueCount = 2,
+            .pClearValues = clear_values,
+        };
+
+        vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
+    }
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    VkDeviceSize zero_offset = 0;
+    VkBuffer current_vertex_buffer = VK_NULL_HANDLE;
+    VkBuffer current_index_buffer = VK_NULL_HANDLE;
+    const size_t model_uniorms_alignment = veekay::graphics::Buffer::structureAlignment(sizeof(ModelUniforms));
+    size_t current_material = SIZE_MAX;
+
+    for (size_t i = 0, n = models.size(); i < n; ++i) {
+        const Model& model = models[i];
+        const Mesh& mesh = model.mesh;
+
+        if (current_vertex_buffer != mesh.vertex_buffer->buffer) {
+            current_vertex_buffer = mesh.vertex_buffer->buffer;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &current_vertex_buffer, &zero_offset);
+        }
+
+        if (current_index_buffer != mesh.index_buffer->buffer) {
+            current_index_buffer = mesh.index_buffer->buffer;
+            vkCmdBindIndexBuffer(cmd, current_index_buffer, zero_offset, VK_INDEX_TYPE_UINT32);
+        }
+
+        size_t material_idx = model.material_index;
+        if (material_idx >= descriptor_sets.size()) {
+            material_idx = 0;
+        }
+
+        if (current_material != model.material_index) {
+            current_material = model.material_index;
+            uint32_t offset = i * model_uniorms_alignment;
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+                0, 1, &descriptor_sets[current_material], 1, &offset);
+        }
+
+        vkCmdDrawIndexed(cmd, mesh.indices, 1, 0, 0, 0);
+    }
+
+    vkCmdEndRenderPass(cmd);
+    vkEndCommandBuffer(cmd);
 }
 
 } // namespace
